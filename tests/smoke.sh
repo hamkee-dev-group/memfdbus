@@ -865,6 +865,22 @@ fi
 grep -F "broker object quota exceeded" "$tmp/quota-objects.err" >/dev/null
 "$bin" get "$quota_id" "$tmp/quota-object-copy.bin" --socket "$quota_sock"
 cmp "$quota_a" "$tmp/quota-object-copy.bin"
+test "$("$bin" drop "$quota_id" --socket "$quota_sock")" = "$quota_id"
+quota_id_b=$("$bin" put "$quota_b" --name quota-b --socket "$quota_sock")
+case "$quota_id_b" in
+    ''|*[!0-9]*)
+        echo "put after drop did not return a numeric id: $quota_id_b" >&2
+        exit 1
+        ;;
+esac
+test "$quota_id_b" != "$quota_id"
+"$bin" get "$quota_id_b" "$tmp/quota-object-copy-b.bin" --socket "$quota_sock"
+cmp "$quota_b" "$tmp/quota-object-copy-b.bin"
+if "$bin" put "$quota_a" --name quota-c --socket "$quota_sock" 2>"$tmp/quota-objects-third.err"; then
+    echo "third put unexpectedly exceeded max object count" >&2
+    exit 1
+fi
+grep -F "broker object quota exceeded" "$tmp/quota-objects-third.err" >/dev/null
 stop_broker
 
 quota_sock="$tmp/quota-bytes.sock"
