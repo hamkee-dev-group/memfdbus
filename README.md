@@ -7,7 +7,7 @@ descriptor over a Unix domain socket. Consumers receive a duplicate descriptor
 and can read or `mmap` the same pages.
 
 This repository contains a small C implementation with the platform-facing
-pieces from [plan.md](./plan.md):
+pieces:
 
 - sealed `memfd` helpers
 - `SCM_RIGHTS` descriptor passing
