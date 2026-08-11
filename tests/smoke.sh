@@ -663,6 +663,35 @@ grep -Fx "broker error: access denied" "$tmp/policy-gamma-name.err" >/dev/null
 "$bin" get --job-id beta --name pub "$tmp/policy-public.bin" --socket "$policy_sock"
 cmp "$quota_a" "$tmp/policy-public.bin"
 
+printf 'delta-owned' > "$tmp/dup-delta.bin"
+printf 'epsilon-owned' > "$tmp/dup-epsilon.bin"
+"$bin" put "$tmp/dup-delta.bin" --name dup-name --job-id delta --allow-job delta \
+    --socket "$policy_sock" >/dev/null
+"$bin" put "$tmp/dup-epsilon.bin" --name dup-name --job-id epsilon --allow-job epsilon \
+    --socket "$policy_sock" >/dev/null
+
+"$bin" get --job-id delta --name dup-name "$tmp/dup-delta-got.bin" --socket "$policy_sock"
+cmp "$tmp/dup-delta.bin" "$tmp/dup-delta-got.bin"
+"$bin" get --job-id epsilon --name dup-name "$tmp/dup-epsilon-got.bin" --socket "$policy_sock"
+cmp "$tmp/dup-epsilon.bin" "$tmp/dup-epsilon-got.bin"
+
+if "$bin" get --job-id gamma --name dup-name "$tmp/dup-gamma.bin" --socket "$policy_sock" \
+    2>"$tmp/dup-gamma.err"; then
+    echo "gamma unexpectedly fetched dup-name" >&2
+    exit 1
+fi
+grep -Fx "broker error: access denied" "$tmp/dup-gamma.err" >/dev/null
+
+if "$bin" drop --name dup-name --socket "$policy_sock" 2>"$tmp/dup-unscoped.err"; then
+    echo "unscoped drop unexpectedly removed a job-owned object" >&2
+    exit 1
+fi
+grep -Fx "broker error: access denied" "$tmp/dup-unscoped.err" >/dev/null
+
+"$bin" drop --name dup-name --job-id delta --socket "$policy_sock" >/dev/null
+"$bin" get --job-id epsilon --name dup-name "$tmp/dup-epsilon-after.bin" --socket "$policy_sock"
+cmp "$tmp/dup-epsilon.bin" "$tmp/dup-epsilon-after.bin"
+
 "$bin" exec --job-id beta "$policy_id" --socket "$policy_sock" -- sh -c '
     cat "/proc/self/fd/$MEMFDBUS_FD" > "$1"
 ' sh "$tmp/policy-exec-beta.bin"

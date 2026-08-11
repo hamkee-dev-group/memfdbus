@@ -481,7 +481,7 @@ static bool object_can_drop_for_job(const struct object *obj, const char *job_id
         return true;
     }
     if (!job_id || job_id[0] == '\0') {
-        return true;
+        return false;
     }
     return job_id_matches(obj->owner_job, job_id);
 }
@@ -842,12 +842,27 @@ static struct object *find_object(struct object_store *store, uint64_t id)
     return NULL;
 }
 
-static struct object *find_latest_object_by_name(struct object_store *store, const char *name)
+static bool object_name_exists(const struct object_store *store, const char *name)
+{
+    for (size_t i = 0; i < store->len; i++) {
+        if (strcmp(store->items[i].name, name) == 0) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static struct object *find_latest_visible_object_by_name(struct object_store *store,
+                                                         const char *name,
+                                                         const char *job_id)
 {
     for (size_t i = store->len; i > 0; i--) {
         struct object *obj = &store->items[i - 1];
 
-        if (strcmp(obj->name, name) == 0) {
+        if (strcmp(obj->name, name) != 0) {
+            continue;
+        }
+        if (object_is_visible_to_job(obj, job_id)) {
             return obj;
         }
     }
@@ -879,13 +894,18 @@ static struct object *find_object_with_index(struct object_store *store, uint64_
     return NULL;
 }
 
-static struct object *find_latest_object_by_name_with_index(struct object_store *store,
-                                                            const char *name, size_t *idx)
+static struct object *find_latest_droppable_object_by_name(struct object_store *store,
+                                                           const char *name,
+                                                           const char *job_id,
+                                                           size_t *idx)
 {
     for (size_t i = store->len; i > 0; i--) {
         struct object *obj = &store->items[i - 1];
 
-        if (strcmp(obj->name, name) == 0) {
+        if (strcmp(obj->name, name) != 0) {
+            continue;
+        }
+        if (object_can_drop_for_job(obj, job_id)) {
             *idx = i - 1;
             return obj;
         }
@@ -1259,7 +1279,6 @@ static void handle_get(int client, struct object_store *store, const struct mfdb
             return;
         }
         lookup_name[req->name_len] = '\0';
-        obj = find_latest_object_by_name(store, lookup_name);
     } else {
         obj = find_object(store, req->object_id);
     }
@@ -1282,6 +1301,19 @@ static void handle_get(int client, struct object_store *store, const struct mfdb
             free(lookup_name);
             return;
         }
+    }
+
+    if (lookup_name) {
+        obj = find_latest_visible_object_by_name(store, lookup_name, caller_job);
+    }
+
+    if (!obj && lookup_name && object_name_exists(store, lookup_name)) {
+        broker_log_event_detail("get", "forbidden", req->object_id, lookup_name, NULL, NULL, caller_job,
+                                selector, "access denied", NULL);
+        send_error(client, MFDB_CMD_GET, MFDB_FORBIDDEN, "access denied");
+        free(caller_job);
+        free(lookup_name);
+        return;
     }
 
     if (!obj) {
@@ -1563,7 +1595,6 @@ static void handle_drop(int client, struct object_store *store, const struct mfd
             return;
         }
         lookup_name[req->name_len] = '\0';
-        obj = find_latest_object_by_name_with_index(store, lookup_name, &idx);
     } else {
         obj = find_object_with_index(store, req->object_id, &idx);
     }
@@ -1586,6 +1617,19 @@ static void handle_drop(int client, struct object_store *store, const struct mfd
             free(lookup_name);
             return;
         }
+    }
+
+    if (lookup_name) {
+        obj = find_latest_droppable_object_by_name(store, lookup_name, caller_job, &idx);
+    }
+
+    if (!obj && lookup_name && object_name_exists(store, lookup_name)) {
+        broker_log_event_detail("drop", "forbidden", req->object_id, lookup_name, NULL, NULL, caller_job,
+                                selector, "access denied", NULL);
+        send_error(client, MFDB_CMD_DROP, MFDB_FORBIDDEN, "access denied");
+        free(caller_job);
+        free(lookup_name);
+        return;
     }
 
     if (!obj) {
