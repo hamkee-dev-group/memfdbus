@@ -61,6 +61,7 @@
 #define MFDB_MAX_JOB_ID 256u
 #define MFDB_MAX_NAME (64u * 1024u)
 #define MFDB_COPY_BUFSZ (1024u * 1024u)
+#define MFDB_BROKER_IO_BUDGET_NS 1000000000LL
 
 enum mfdb_cmd {
     MFDB_CMD_PUT = 1,
@@ -115,6 +116,8 @@ struct object_store {
 };
 
 static volatile sig_atomic_t stop_broker;
+/* Negative for CLI clients. The single-threaded broker resets this per request. */
+static long long broker_io_remaining_ns = -1;
 
 static void die(const char *fmt, ...)
 {
@@ -178,34 +181,93 @@ static ssize_t retry_write(int fd, const void *buf, size_t count)
     return n;
 }
 
-static ssize_t retry_send_nosignal(int fd, const void *buf, size_t count)
+static long long monotonic_ns(void)
 {
-    ssize_t n;
+    struct timespec ts;
 
-    do {
-        n = send(fd, buf, count, MSG_NOSIGNAL);
-    } while (n < 0 && errno == EINTR);
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000000 + ts.tv_nsec;
+}
+
+static int socket_io_budget_ms(long long deadline)
+{
+    long long ns = deadline - monotonic_ns();
+
+    if (stop_broker) {
+        errno = ECANCELED;
+        return -1;
+    }
+    if (ns <= 0) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    return (int)((ns + 999999) / 1000000);
+}
+
+static ssize_t socket_io(int fd, struct msghdr *msg, short events)
+{
+    struct pollfd pfd = {.fd = fd, .events = events};
+    bool broker = broker_io_remaining_ns >= 0;
+    long long deadline = broker ? monotonic_ns() + broker_io_remaining_ns : 0;
+    ssize_t n = -1;
+
+    while (!broker || socket_io_budget_ms(deadline) >= 0) {
+        n = events == POLLIN ? recvmsg(fd, msg, MSG_CMSG_CLOEXEC) : sendmsg(fd, msg, MSG_NOSIGNAL);
+        if (n >= 0) {
+            break;
+        }
+        if (errno == EINTR) {
+            continue;
+        }
+        if (!broker || (errno != EAGAIN && errno != EWOULDBLOCK)) {
+            break;
+        }
+
+        int timeout = socket_io_budget_ms(deadline);
+        if (timeout < 0) {
+            break;
+        }
+        int ready = poll(&pfd, 1, timeout);
+        if (ready == 0) {
+            errno = ETIMEDOUT;
+            break;
+        }
+        if (ready < 0 && errno != EINTR) {
+            break;
+        }
+    }
+    if (broker) {
+        /* Carry unused time into the next transfer, pausing the clock in handlers. */
+        long long remaining = deadline - monotonic_ns();
+        broker_io_remaining_ns = remaining > 0 ? remaining : 0;
+    }
     return n;
 }
 
-static int read_full(int fd, void *buf, size_t len)
+static int socket_io_full(int fd, void *buf, size_t len, short events)
 {
-    char *p = buf;
+    struct iovec iov = {.iov_base = buf, .iov_len = len};
+    struct msghdr msg = {.msg_iov = &iov, .msg_iovlen = 1};
 
-    while (len > 0) {
-        ssize_t n = retry_read(fd, p, len);
+    while (iov.iov_len > 0) {
+        ssize_t n = socket_io(fd, &msg, events);
 
         if (n == 0) {
-            errno = ECONNRESET;
+            errno = events == POLLIN ? ECONNRESET : EPIPE;
             return -1;
         }
         if (n < 0) {
             return -1;
         }
-        p += n;
-        len -= (size_t)n;
+        iov.iov_base = (char *)iov.iov_base + n;
+        iov.iov_len -= (size_t)n;
     }
     return 0;
+}
+
+static int read_full(int fd, void *buf, size_t len)
+{
+    return socket_io_full(fd, buf, len, POLLIN);
 }
 
 static int write_full(int fd, const void *buf, size_t len)
@@ -226,18 +288,7 @@ static int write_full(int fd, const void *buf, size_t len)
 
 static int send_full(int fd, const void *buf, size_t len)
 {
-    const char *p = buf;
-
-    while (len > 0) {
-        ssize_t n = retry_send_nosignal(fd, p, len);
-
-        if (n <= 0) {
-            return -1;
-        }
-        p += n;
-        len -= (size_t)n;
-    }
-    return 0;
+    return socket_io_full(fd, (void *)buf, len, POLLOUT);
 }
 
 static void close_nointr(int fd)
@@ -578,9 +629,7 @@ static int send_msg_maybe_fd(int sock, const struct mfdb_msg *msg, int fd)
         mh.msg_controllen = CMSG_SPACE(sizeof(int));
     }
 
-    do {
-        n = sendmsg(sock, &mh, MSG_NOSIGNAL);
-    } while (n < 0 && errno == EINTR);
+    n = socket_io(sock, &mh, POLLOUT);
 
     if (n < 0) {
         return -1;
@@ -616,9 +665,7 @@ static int recv_msg_maybe_fd(int sock, struct mfdb_msg *msg, int *out_fd)
     mh.msg_control = control;
     mh.msg_controllen = sizeof(control);
 
-    do {
-        n = recvmsg(sock, &mh, MSG_CMSG_CLOEXEC);
-    } while (n < 0 && errno == EINTR);
+    n = socket_io(sock, &mh, POLLIN);
 
     if (n < 0) {
         return -1;
@@ -1672,6 +1719,8 @@ static void handle_client(int client, struct object_store *store)
     struct mfdb_msg req;
     int fd = -1;
 
+    broker_io_remaining_ns = MFDB_BROKER_IO_BUDGET_NS;
+
     if (recv_msg_maybe_fd(client, &req, &fd) < 0) {
         close_nointr(fd);
         return;
@@ -1815,8 +1864,8 @@ static int run_broker(const char *socket_path, size_t max_name_bytes, size_t max
         }
 
         if (pfds[0].revents & POLLIN) {
-            for (;;) {
-                int client = accept4(srv, NULL, NULL, SOCK_CLOEXEC);
+            while (!stop_broker) {
+                int client = accept4(srv, NULL, NULL, SOCK_CLOEXEC | SOCK_NONBLOCK);
 
                 if (client < 0) {
                     if (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR) {
@@ -1829,6 +1878,7 @@ static int run_broker(const char *socket_path, size_t max_name_bytes, size_t max
                 if (client_len >= max_clients) {
                     broker_log_event_detail("unknown", "error", 0, NULL, NULL, NULL, NULL,
                                             NULL, "broker client quota exceeded", NULL);
+                    broker_io_remaining_ns = MFDB_BROKER_IO_BUDGET_NS;
                     send_error(client, 0, MFDB_ERR, "broker client quota exceeded");
                     close_nointr(client);
                     continue;
@@ -1854,7 +1904,7 @@ static int run_broker(const char *socket_path, size_t max_name_bytes, size_t max
         }
 
         /* pfds[p] is the snapshot entry for clients[i]; clients accepted above have none. */
-        for (size_t i = 0, p = 1; p < nfds; p++) {
+        for (size_t i = 0, p = 1; p < nfds && !stop_broker; p++) {
             short revents = pfds[p].revents;
 
             if (revents & POLLIN) {

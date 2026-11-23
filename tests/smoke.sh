@@ -950,6 +950,10 @@ expect_list_ok(idle, "idle client")
 PY
 stop_broker
 
+"$cc" $cflags -o "$tmp/stalled_broker" tests/stalled_broker.c build/memfdbus.o build/sha256.o \
+    -Wl,--wrap=accept4,--wrap=realloc,--wrap=clock_gettime $ldflags
+python3 tests/stalled_peer.py "$bin" "$tmp" "$tmp/stalled_broker"
+
 quota_sock="$tmp/quota-objects.sock"
 quota_log="$tmp/quota-objects.log"
 start_broker "$quota_sock" "$quota_log" --max-objects 1
