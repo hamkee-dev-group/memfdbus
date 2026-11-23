@@ -883,6 +883,73 @@ wait "$client_holder_pid"
 "$bin" list --socket "$client_quota_sock" >"$tmp/client-quota-after.txt"
 stop_broker
 
+poll_sock="$tmp/poll-snapshot.sock"
+poll_log="$tmp/poll-snapshot.log"
+start_broker "$poll_sock" "$poll_log"
+python3 - "$poll_sock" <<'PY'
+import socket
+import struct
+import sys
+
+MAGIC = 0x4d464442
+VERSION = 1
+CMD_LIST = 3
+OK = 0
+HEADER_FMT = "=IHHIIQQIIII"
+
+
+def connect():
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(5)
+    sock.connect(sys.argv[1])
+    return sock
+
+
+def send_list(sock):
+    sock.sendall(struct.pack(HEADER_FMT, MAGIC, VERSION, CMD_LIST, 0, 0, 0, 0, 0, 0, 0, 0))
+
+
+def expect_list_ok(sock, who):
+    resp = b""
+    while len(resp) < 48:
+        try:
+            chunk = sock.recv(48 - len(resp))
+        except OSError as exc:
+            raise SystemExit(f"{who}: no LIST response from broker: {exc}")
+        if not chunk:
+            raise SystemExit(f"{who}: broker closed before answering LIST")
+        resp += chunk
+    status = struct.unpack(HEADER_FMT, resp)[3]
+    if status != OK:
+        raise SystemExit(f"{who}: expected OK status, got {status}")
+    sock.close()
+
+
+# The broker's poll snapshot holds only the listener when this client is accepted.
+first = connect()
+send_list(first)
+expect_list_ok(first, "first client")
+
+# ready precedes idle in the broker's client array, so removing ready shifts idle
+# into its slot; idle must not inherit ready's readiness and stall the broker.
+ready = connect()
+idle = connect()
+other = connect()
+send_list(ready)
+send_list(other)
+expect_list_ok(ready, "ready client")
+expect_list_ok(other, "other client")
+
+# late is accepted after a snapshot that already holds idle.
+late = connect()
+send_list(late)
+expect_list_ok(late, "late client")
+
+send_list(idle)
+expect_list_ok(idle, "idle client")
+PY
+stop_broker
+
 quota_sock="$tmp/quota-objects.sock"
 quota_log="$tmp/quota-objects.log"
 start_broker "$quota_sock" "$quota_log" --max-objects 1

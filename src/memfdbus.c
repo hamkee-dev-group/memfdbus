@@ -1853,8 +1853,9 @@ static int run_broker(const char *socket_path, size_t max_name_bytes, size_t max
             }
         }
 
-        for (size_t i = 0; i < client_len;) {
-            short revents = pfds[i + 1].revents;
+        /* pfds[p] is the snapshot entry for clients[i]; clients accepted above have none. */
+        for (size_t i = 0, p = 1; p < nfds; p++) {
+            short revents = pfds[p].revents;
 
             if (revents & POLLIN) {
                 handle_client(clients[i], &store);
