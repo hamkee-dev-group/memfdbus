@@ -427,7 +427,8 @@ static int recv_response(int sock, struct mfdb_msg *resp, int *fd, struct memfdb
     if (recv_msg_maybe_fd(sock, resp, fd) < 0) {
         return set_errno_error(err, "receive response");
     }
-    if (!valid_msg(resp)) {
+    /* text_len + 1 is allocated for response text and must not wrap a 32-bit size_t. */
+    if (!valid_msg(resp) || (size_t)resp->text_len + 1 == 0) {
         close_nointr(*fd);
         *fd = -1;
         return set_error(err, MEMFDBUS_RESULT_ERROR, EPROTO, "invalid response from broker");

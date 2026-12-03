@@ -822,7 +822,8 @@ static void recv_response_or_die(int sock, struct mfdb_msg *resp, int *fd)
     if (recv_msg_maybe_fd(sock, resp, fd) < 0) {
         die_errno("receive response");
     }
-    if (!valid_msg(resp)) {
+    /* text_len + 1 is allocated for response text and must not wrap a 32-bit size_t. */
+    if (!valid_msg(resp) || (size_t)resp->text_len + 1 == 0) {
         die("invalid response from broker");
     }
     if (resp->status != MFDB_OK && resp->text_len) {

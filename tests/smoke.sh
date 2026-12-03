@@ -1063,4 +1063,77 @@ grep -F "object not found" "$tmp/digest-mismatch-get.err" >/dev/null
 "$bin" get --name match-object "$tmp/digest-match-get.bin" --socket "$digest_sock"
 stop_broker
 
+"$cc" $cflags -Iinclude -o "$tmp/api_text_len" tests/api_text_len.c build/libmemfdbus.a $ldflags
+python3 - "$tmp/text-len.sock" "$bin" "$tmp/api_text_len" "$tmp/text-len-get.bin" <<'PY'
+import os
+import socket
+import struct
+import subprocess
+import sys
+
+MAGIC = 0x4d464442
+VERSION = 1
+CMD_GET = 2
+CMD_LIST = 3
+OK = 0
+ERR = 1
+HEADER_FMT = "=IHHIIQQIIII"
+
+sock_path, bin_path, api_probe, get_out = sys.argv[1:]
+
+listener = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+listener.bind(sock_path)
+listener.listen(1)
+listener.settimeout(5)
+
+
+def recv_exact(conn, size):
+    data = b""
+    while len(data) < size:
+        chunk = conn.recv(size - len(data))
+        if not chunk:
+            raise SystemExit("client closed before sending its request")
+        data += chunk
+    return data
+
+
+def answer(cmd, status, body):
+    conn, _ = listener.accept()
+    conn.settimeout(5)
+    req = struct.unpack(HEADER_FMT, recv_exact(conn, 48))
+    recv_exact(conn, req[4] + req[7] + req[8] + req[9])
+    conn.sendall(struct.pack(HEADER_FMT, MAGIC, VERSION, cmd, status,
+                             0, 0, 0, 0, 0xFFFFFFFF, 0, 0) + body)
+    conn.close()
+
+
+# text_len + 1 is allocated for LIST text and for error text. Only a 32-bit size_t
+# (ELF class 1) wraps that to 0 and must reject the header before any payload;
+# elsewhere the length is valid and the client fails on the truncated body instead.
+with open(bin_path, "rb") as elf:
+    wraps = elf.read(5)[4] == 1
+payload = b"x" * 4096
+for cmd, status, body in (
+    (CMD_LIST, OK, b""),
+    (CMD_LIST, ERR, b""),
+    (CMD_LIST, OK, payload),
+    (CMD_GET, ERR, payload),
+):
+    op = "list" if cmd == CMD_LIST else "get"
+    cli = [bin_path, "list"] if cmd == CMD_LIST else [bin_path, "get", "1", get_out]
+    for argv, code, rejected in (
+        (cli + ["--socket", sock_path], 1, wraps),
+        ([api_probe, op, sock_path], 0, False),
+    ):
+        client = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        answer(cmd, status, body)
+        out, err = client.communicate(timeout=5)
+        got = (client.returncode, out, err == b"invalid response from broker\n")
+        if got != (code, b"", rejected):
+            raise SystemExit(f"{argv[0]} {op} status={status} body={len(body)}: "
+                             f"got {client.returncode} {out!r} {err!r}")
+if os.path.exists(get_out):
+    raise SystemExit("get wrote output for a rejected response")
+PY
+
 printf 'smoke ok: objects %s, %s, and %s\n' "$id" "$stdin_id" "$id_v2"
