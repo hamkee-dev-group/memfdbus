@@ -950,6 +950,66 @@ expect_list_ok(idle, "idle client")
 PY
 stop_broker
 
+scm_sock="$tmp/scm-rights.sock"
+scm_log="$tmp/scm-rights.log"
+start_broker "$scm_sock" "$scm_log"
+python3 - "$scm_sock" "$broker_pid" <<'PY'
+import array
+import os
+import socket
+import struct
+import sys
+
+MAGIC = 0x4d464442
+VERSION = 1
+CMD_LIST = 3
+OK = 0
+HEADER_FMT = "=IHHIIQQIIII"
+
+sock_path, broker_pid = sys.argv[1:]
+
+
+def broker_fds():
+    return len(os.listdir(f"/proc/{broker_pid}/fd"))
+
+
+def send_list(count):
+    fds = [os.open(os.devnull, os.O_RDONLY) for _ in range(count)]
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(5)
+    sock.connect(sock_path)
+    sock.sendmsg([struct.pack(HEADER_FMT, MAGIC, VERSION, CMD_LIST, 0, 0, 0, 0, 0, 0, 0, 0)],
+                 [(socket.SOL_SOCKET, socket.SCM_RIGHTS, array.array("i", fds))])
+    for fd in fds:
+        os.close(fd)
+    # The broker closes the connection only after it has released the request's descriptors.
+    resp = b""
+    while True:
+        chunk = sock.recv(4096)
+        if not chunk:
+            break
+        resp += chunk
+    sock.close()
+    return resp
+
+
+# The broker's control buffer is CMSG_SPACE(sizeof(int)); one descriptor past its capacity
+# truncates the control message and the broker drops the request.
+int_size = struct.calcsize("i")
+capacity = (socket.CMSG_SPACE(int_size) - socket.CMSG_LEN(0)) // int_size
+for count in sorted({2, capacity + 1}):
+    before = broker_fds()
+    for _ in range(20):
+        resp = send_list(count)
+        if count <= capacity and (len(resp) < 48 or
+                                  struct.unpack(HEADER_FMT, resp[:48])[3] != OK):
+            raise SystemExit(f"LIST carrying {count} descriptors was not answered OK")
+    after = broker_fds()
+    if after > before:
+        raise SystemExit(f"broker leaked descriptors with {count} per LIST: {before} -> {after}")
+PY
+stop_broker
+
 "$cc" $cflags -o "$tmp/stalled_broker" tests/stalled_broker.c build/memfdbus.o build/sha256.o \
     -Wl,--wrap=accept4,--wrap=realloc,--wrap=clock_gettime $ldflags
 python3 tests/stalled_peer.py "$bin" "$tmp" "$tmp/stalled_broker"

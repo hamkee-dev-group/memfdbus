@@ -674,17 +674,30 @@ static int recv_msg_maybe_fd(int sock, struct mfdb_msg *msg, int *out_fd)
         errno = ECONNRESET;
         return -1;
     }
-    if (mh.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
-        errno = EMSGSIZE;
-        return -1;
+
+    /* The kernel installs every descriptor that fits, even in a truncated message. */
+    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&mh); cmsg; cmsg = CMSG_NXTHDR(&mh, cmsg)) {
+        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS) {
+            size_t count = (cmsg->cmsg_len - CMSG_LEN(0)) / sizeof(int);
+
+            for (size_t i = 0; i < count; i++) {
+                int fd;
+
+                memcpy(&fd, CMSG_DATA(cmsg) + i * sizeof(int), sizeof(int));
+                if (*out_fd < 0) {
+                    *out_fd = fd;
+                } else {
+                    close_nointr(fd);
+                }
+            }
+        }
     }
 
-    for (struct cmsghdr *cmsg = CMSG_FIRSTHDR(&mh); cmsg; cmsg = CMSG_NXTHDR(&mh, cmsg)) {
-        if (cmsg->cmsg_level == SOL_SOCKET && cmsg->cmsg_type == SCM_RIGHTS &&
-            cmsg->cmsg_len >= CMSG_LEN(sizeof(int))) {
-            memcpy(out_fd, CMSG_DATA(cmsg), sizeof(int));
-            break;
-        }
+    if (mh.msg_flags & (MSG_TRUNC | MSG_CTRUNC)) {
+        close_nointr(*out_fd);
+        *out_fd = -1;
+        errno = EMSGSIZE;
+        return -1;
     }
 
     if ((size_t)n < sizeof(*msg) &&
